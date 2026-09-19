@@ -389,9 +389,18 @@ public final class TeamSpeakDesktopApp extends Application {
         });
     }
 
+    private ContextMenu activeUserMenu;
+
     private void render(GatewaySnapshot snapshot) {
         if (snapshot == null || root == null) return;
         current = snapshot;
+        if (activeUserMenu != null && activeUserMenu.isShowing()) {
+            // Preserve the menu's anchor until the interaction finishes. The latest
+            // snapshot is retained and rendered as soon as the menu closes.
+            updateTimers();
+            renderConnection(snapshot);
+            return;
+        }
         if (snapshot.getStatus() == ConnectionStatus.CONNECTING
                 || snapshot.getStatus() == ConnectionStatus.DISCONNECTED
                 || snapshot.getStatus() == ConnectionStatus.ERROR) {
@@ -898,6 +907,12 @@ public final class TeamSpeakDesktopApp extends Application {
         String serverId = current.getServerId();
         double decibels = clientVolumeStore.get(serverId, user);
         ContextMenu menu = new ContextMenu();
+        if (activeUserMenu != null) activeUserMenu.hide();
+        activeUserMenu = menu;
+        menu.setOnHidden(event -> {
+            if (activeUserMenu == menu) activeUserMenu = null;
+            Platform.runLater(() -> render(current));
+        });
         stylePopup(menu);
         MenuItem volume = new MenuItem(t("volume.change"));
         volume.setGraphic(controlIcon(ControlIcon.SPEAKERS, false));

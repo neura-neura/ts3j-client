@@ -194,7 +194,7 @@ final class TeamSpeakAudioBridge implements Microphone, AutoCloseable {
                 int concealedSamples = state.decoder.decode(null, 0, 0, concealed, 0,
                         concealed.length, false);
                 if (concealedSamples > 0) {
-                    applyGain(concealed, concealedSamples, volumeDb(state.clientId));
+                    state.gain.apply(concealed, concealedSamples, volumeDb(state.clientId));
                     enqueueDecodedFrames(state.clientId, concealed, concealedSamples);
                 }
             }
@@ -210,7 +210,7 @@ final class TeamSpeakAudioBridge implements Microphone, AutoCloseable {
             int samples = state.decoder.decode(data, 0, data.length, decoded, 0,
                     MAX_DECODED_SAMPLES, false);
             if (samples > 0) {
-                applyGain(decoded, samples, volumeDb(state.clientId));
+                state.gain.apply(decoded, samples, volumeDb(state.clientId));
                 enqueueDecodedFrames(state.clientId, decoded, samples);
                 state.lastDecodedSamples = samples;
             }
@@ -224,6 +224,7 @@ final class TeamSpeakAudioBridge implements Microphone, AutoCloseable {
     private static final class VoiceDecoderState {
         private final int clientId;
         private final OpusDecoder decoder;
+        private final VoiceGain gain = new VoiceGain();
         private int expectedPacketId = -1;
         private int lastDecodedSamples = AudioDeviceService.VOICE_FRAME_SAMPLES;
         private final Map<Integer, PacketBody0Voice> pendingPackets = new HashMap<>();

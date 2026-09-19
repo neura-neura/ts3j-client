@@ -91,6 +91,11 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
                 return thread;
             });
     private final List<Consumer<GatewaySnapshot>> listeners = new CopyOnWriteArrayList<>();
+    private final ScheduledExecutorService timerHttpExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread thread = new Thread(r, "ts3j-timer-http");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final List<Consumer<TeamSpeakActivity>> activityListeners = new CopyOnWriteArrayList<>();
     private final Map<Integer, ChannelView> channels = new HashMap<>();
     private final Map<Integer, ClientView> clients = new HashMap<>();
@@ -140,6 +145,58 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
         this.sessions = sessions;
         this.clock = clock;
         this.chatRepository = chatRepository;
+        timerHttpExecutor.scheduleWithFixedDelay(this::pollTimerService, 0, 1, TimeUnit.SECONDS);
+    }
+
+    private void pollTimerService() {
+        final LocalTeamspeakClientSocket expected = socket;
+        final ConnectionConfig target = config;
+        if (closed || expected == null || target == null || !serverAuthorityEnabled
+                || initialSync || !sessionStateReady || status != ConnectionStatus.CONNECTED_IN_CHANNEL) return;
+        java.net.HttpURLConnection request = null;
+        try {
+            java.net.URL url = new java.net.URI("http", null, target.getHost(),
+                    Integer.getInteger("timer.http.port", 10082), "/session", null, null).toURL();
+            request = (java.net.HttpURLConnection) url.openConnection();
+            request.setConnectTimeout(2000);
+            request.setReadTimeout(2000);
+            request.setInstanceFollowRedirects(false);
+            request.setUseCaches(false);
+            long sent = System.nanoTime();
+            if (request.getResponseCode() != 200) return;
+            String body;
+            try (java.io.InputStream input = request.getInputStream()) {
+                java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+                byte[] bytes = new byte[1024];
+                int count;
+                while ((count = input.read(bytes)) >= 0) {
+                    if (buffer.size() + count > 65536) return;
+                    buffer.write(bytes, 0, count);
+                }
+                body = new String(buffer.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+            }
+            long halfRtt = (System.nanoTime() - sent) / 2;
+            synchronized (this) {
+                if (socket != expected || config != target || !serverAuthorityEnabled || closed) return;
+                for (String line : body.split("\\n")) {
+                    ServerSessionMarker marker = parseServerSessionMarker(line.trim());
+                    if (marker == null || !target.serverId().equals(marker.serverId)) continue;
+                    SessionKey key = new SessionKey(marker.serverId, marker.channelId);
+                    VoiceRoomSession existing = sessions.snapshot().get(key);
+                    if (marker.start.equals(latestServerSessionStarts.get(key))
+                            && existing != null && existing.isStartKnown()) continue;
+                    if (marker.start.isAfter(marker.serverNow)) continue;
+                    Instant effective = clock.instant().minus(java.time.Duration.between(
+                            marker.start, marker.serverNow).plusNanos(halfRtt));
+                    latestServerSessionStarts.put(key, marker.start);
+                    adoptOrQueueServerSessionStart(key, effective, "http-session:" + marker.sessionId
+                            + ":" + marker.channelId + ":" + (++eventSequence));
+                    publish();
+                }
+            }
+        } catch (Exception ignored) {
+            // Optional service unavailable: keep the established session, never invent one.
+        } finally { if (request != null) request.disconnect(); }
     }
 
     public void addListener(Consumer<GatewaySnapshot> listener) {
@@ -1045,6 +1102,7 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
 
     private void sendChannelSessionMarkerRequest(LocalTeamspeakClientSocket expectedSocket,
                                                  int channelId) {
+        if (serverAuthorityEnabled) return;
         try {
             if (socket != expectedSocket || closed || initialSync || !sessionStateReady) return;
             // This request is deliberately emitted for every join or rejoin
@@ -1058,6 +1116,7 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
 
     private void requestPeerSessionMarkers(LocalTeamspeakClientSocket expectedSocket,
                                            Map<Integer, ClientView> knownClients) {
+        if (serverAuthorityEnabled) return;
         if (expectedSocket == null || knownClients == null) return;
         int localId = expectedSocket.getClientId();
         for (ClientView client : knownClients.values()) {
@@ -1069,6 +1128,7 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
 
     private void queuePeerSessionMarker(final LocalTeamspeakClientSocket expectedSocket,
                                         final int peerId, final int channelId) {
+        if (serverAuthorityEnabled) return;
         if (expectedSocket == null || peerId < 0 || channelId < 0) return;
         ioExecutor.submit(new Runnable() {
             @Override
@@ -2054,6 +2114,7 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
     @Override
     public void close() {
         closed = true;
+        timerHttpExecutor.shutdownNow();
         disconnect();
         sessionMarkerRetryExecutor.shutdownNow();
         ioExecutor.shutdownNow();

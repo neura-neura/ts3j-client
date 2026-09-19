@@ -210,12 +210,22 @@ official client when connecting with only an address.
 
 ## Optional authoritative timer service
 
+**Since 1.0.17:** the client reads the timer directly from
+`http://<TeamSpeak-host>:10082/session`. Update the companion service as well
+as every desktop client. The timer service no longer writes control messages
+to channel chat, so official TeamSpeak clients receive no timer notification
+sounds. Permit TCP port 10082 between the clients and the service on your
+LAN/VPN; keep the endpoint on that trusted network. It exposes only the session
+identifier, timestamps, and occupied channel IDs, never Query credentials.
+The endpoint is read-only. Its port can be overridden on both applications
+with the JVM option `-Dtimer.http.port=<port>` before `-jar`.
+
 The desktop no longer creates or persists a timer locally. For a timer that is
 shared correctly by every instance, install the companion
 [`ts3j-session-timer`](https://github.com/neura-neura/ts3j-session-timer)
 service once beside the TeamSpeak virtual server. It owns the zero-to-one and
 one-to-zero transitions, persists `voiceSessionStart`, and sends an
-authoritative UTC marker to every connected client. The desktop keeps only the
+authoritative UTC snapshot for connected clients to read. The desktop keeps only the
 in-memory channel occupancy needed to render that server-provided start; the
 old shared state-file field is retained only as a source-compatibility detail.
 
@@ -242,8 +252,8 @@ shows a neutral active state instead of displaying an invented duration.
    (`9987/UDP`). Never commit the real password.
 
 3. Grant the dedicated ServerQuery account permission to select the virtual
-   server, list real clients, receive client/server notifications, and send
-   channel messages. Run the JAR as a long-running service (systemd is shown
+   server, list real clients, and receive client/server notifications.
+   Sending channel messages is no longer required. Run the JAR as a long-running service (systemd is shown
    in the timer repository README), and keep its state directory on persistent
    storage.
 
@@ -252,7 +262,7 @@ shows a neutral active state instead of displaying an invented duration.
    timer service or database is needed on the desktop machines.
 
 When the service sees the first real client it starts a new UTC session. It
-keeps that start while any real client remains, sends the same marker to active
+keeps that start while any real client remains, exposes the same start for active
 voice channels, and clears it after the last real client leaves. A later first
 client therefore starts at `00:00:00`. ServerQuery helper clients are ignored,
 and periodic reconciliation handles duplicate, late, or missed events.

@@ -43,6 +43,12 @@ final class AudioDeviceService implements AutoCloseable {
     static final double VOICE_ON_THRESHOLD = VoiceActivityDetector.ON_THRESHOLD;
 
     private final Object captureLock = new Object();
+    private final java.util.concurrent.ExecutorService deviceChanges =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread thread = new Thread(r, "ts3j-audio-device-changes");
+                thread.setDaemon(true);
+                return thread;
+            });
     private volatile String captureDeviceId;
     private volatile String playbackDeviceId;
     private volatile boolean running;
@@ -125,19 +131,21 @@ final class AudioDeviceService implements AutoCloseable {
     void start() {
         if (running) return;
         running = true;
-        restartCapture();
+        deviceChanges.execute(this::restartCapture);
         startPlayback();
     }
 
     void setCaptureDeviceId(String id) {
+        if (normalize(id).equals(captureDeviceId)) return;
         captureDeviceId = normalize(id);
         clearCaptureFrames();
-        if (running) restartCapture();
+        if (running) deviceChanges.execute(this::restartCapture);
     }
 
     void setPlaybackDeviceId(String id) {
+        if (normalize(id).equals(playbackDeviceId)) return;
         playbackDeviceId = normalize(id);
-        if (running) restartPlayback();
+        if (running) deviceChanges.execute(this::restartPlayback);
     }
 
     void playTestTone() {
@@ -151,7 +159,7 @@ final class AudioDeviceService implements AutoCloseable {
         String selected = normalize(deviceId);
         if (!selected.isEmpty() && !selected.equals(playbackDeviceId)) {
             playbackDeviceId = selected;
-            restartPlayback();
+            deviceChanges.execute(this::restartPlayback);
         }
         Thread next = new Thread(this::playTone, "ts3j-client-audio-test");
         next.setDaemon(true);
@@ -181,9 +189,9 @@ final class AudioDeviceService implements AutoCloseable {
     private void captureLoop(TargetDataLine line) {
         // Keep the attack responsive for short words while the state
         // hysteresis below prevents the extra samples from flashing the tray.
-        byte[] buffer = new byte[4096];
         int sourceFrameBytes = Math.max(2, Math.round(
                 line.getFormat().getSampleRate() * VOICE_FRAME_SAMPLES / VOICE_SAMPLE_RATE) * 2);
+        byte[] buffer = new byte[sourceFrameBytes];
         byte[] frame = new byte[sourceFrameBytes];
         int frameFill = 0;
         try {
@@ -215,9 +223,9 @@ final class AudioDeviceService implements AutoCloseable {
                 captureLine = null;
                 try { line.stop(); } catch (Exception ignored) { }
                 try { line.close(); } catch (Exception ignored) { }
+                voiceCaptureReady = false;
+                publishCapture(0.0D);
             }
-            voiceCaptureReady = false;
-            publishCapture(0.0D);
         }
     }
 
@@ -228,7 +236,7 @@ final class AudioDeviceService implements AutoCloseable {
             // meter as decoded TeamSpeak audio.
             int sampleRate = (int) VOICE_SAMPLE_RATE;
             int totalSamples = sampleRate / 2;
-            byte[] buffer = new byte[2048];
+            byte[] buffer = new byte[VOICE_FRAME_BYTES];
             int sample = 0;
             while (sample < totalSamples && !Thread.currentThread().isInterrupted()) {
                 int samplesInBuffer = Math.min(buffer.length / 2, totalSamples - sample);
@@ -241,7 +249,7 @@ final class AudioDeviceService implements AutoCloseable {
                     buffer[i * 2 + 1] = (byte) ((value >>> 8) & 0xff);
                 }
                 enqueuePlaybackFrame(Arrays.copyOf(buffer, samplesInBuffer * 2));
-                try { Thread.sleep(8L); } catch (InterruptedException interrupted) {
+                try { Thread.sleep(20L); } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     break;
                 }
@@ -263,6 +271,8 @@ final class AudioDeviceService implements AutoCloseable {
 
     private void restartPlayback() {
         SourceDataLine line = playbackLine;
+        playbackLine = null;
+        clearPlaybackFrames();
         if (line != null) {
             try { line.stop(); } catch (Exception ignored) { }
             try { line.close(); } catch (Exception ignored) { }
@@ -271,7 +281,8 @@ final class AudioDeviceService implements AutoCloseable {
 
     private void playbackLoop() {
         while (running && !Thread.currentThread().isInterrupted()) {
-            SourceDataLine line = openPlaybackLine(playbackDeviceId);
+            String requestedDevice = playbackDeviceId;
+            SourceDataLine line = openPlaybackLine(requestedDevice);
             if (line == null) {
                 publishOutput(0.0D);
                 try { Thread.sleep(250L); } catch (InterruptedException interrupted) {
@@ -281,11 +292,18 @@ final class AudioDeviceService implements AutoCloseable {
                 continue;
             }
             playbackLine = line;
+            if (!running || !requestedDevice.equals(playbackDeviceId)) {
+                line.close();
+                if (playbackLine == line) playbackLine = null;
+                continue;
+            }
             Map<Integer, Deque<byte[]>> pendingBySource = new HashMap<>();
             boolean primed = false;
             long queueEpoch = playbackQueueEpoch;
             short previousPlaybackSample = 0;
             boolean hasPreviousPlaybackSample = false;
+            boolean wasSilence = true;
+            long bufferingSince = 0;
             byte[] silence = new byte[VOICE_FRAME_BYTES];
             try {
                 while (running && playbackLine == line && !Thread.currentThread().isInterrupted()) {
@@ -297,23 +315,29 @@ final class AudioDeviceService implements AutoCloseable {
                         queueEpoch = playbackQueueEpoch;
                     }
                     drainPlaybackFrames(pendingBySource);
-                    if (!primed && pendingFrameCount(pendingBySource) < PLAYBACK_PREBUFFER_FRAMES) {
-                        // Wait for a few frames before starting the stream so
-                        // normal network jitter does not become an audible
-                        // underrun. Once primed, silence is written for gaps
-                        // to keep the device clock continuous.
+                    int pending = pendingFrameCount(pendingBySource);
+                    if (pending > 0 && bufferingSince == 0) bufferingSince = System.nanoTime();
+                    if (!primed && pending < PLAYBACK_PREBUFFER_FRAMES
+                            && (pending == 0 || System.nanoTime() - bufferingSince < 60000000L)) {
+                        // Keep the hardware clock running while buffering; sleeping
+                        // here drains its buffer and causes another burst/underrun.
+                        byte[] quiet = resamplePcm(silence, VOICE_SAMPLE_RATE,
+                                line.getFormat().getSampleRate());
+                        line.write(quiet, 0, quiet.length);
                         publishOutput(0.0D);
-                        try { Thread.sleep(2L); } catch (InterruptedException interrupted) {
-                            Thread.currentThread().interrupt();
-                            break;
-                        }
                         continue;
                     }
                     primed = true;
+                    bufferingSince = 0;
                     byte[] pcm = mixNextPlaybackFrame(pendingBySource);
-                    if (pcm == null) pcm = silence;
-                    pcm = smoothPcmBoundary(pcm, previousPlaybackSample,
-                            hasPreviousPlaybackSample);
+                    boolean isSilence = pcm == null;
+                    if (isSilence) { pcm = silence; primed = false; }
+                    // Continuous PCM already has a continuous waveform. Ramping every
+                    // frame amplitude-modulates speech at 50 Hz. Fade only at gaps.
+                    if (isSilence != wasSilence || !hasPreviousPlaybackSample) {
+                        pcm = smoothPcmBoundary(pcm, previousPlaybackSample, hasPreviousPlaybackSample);
+                    }
+                    wasSilence = isSilence;
                     previousPlaybackSample = readSample(pcm, VOICE_FRAME_SAMPLES - 1);
                     hasPreviousPlaybackSample = true;
                     byte[] output = resamplePcm(pcm, VOICE_SAMPLE_RATE,
@@ -622,6 +646,7 @@ final class AudioDeviceService implements AutoCloseable {
     @Override
     public void close() {
         running = false;
+        deviceChanges.shutdownNow();
         synchronized (captureLock) {
             closeCaptureLine();
         }
