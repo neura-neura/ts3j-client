@@ -15,6 +15,9 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ExecutorService;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -145,6 +148,59 @@ public class TeamSpeakActivityTest {
             assertEquals(TeamSpeakActivity.Type.CHAT_SENT, activities.get(0).getType());
             assertEquals(TeamSpeakActivity.Type.CHAT_SENT, activities.get(1).getType());
         } finally {
+            gateway.close();
+        }
+    }
+
+    @Test
+    public void rapidMuteClicksGiveImmediateFeedbackAndCoalescePendingServerUpdates() throws Exception {
+        TeamSpeakGateway gateway = new TeamSpeakGateway(
+                new VoiceSessionCoordinator(new InMemoryVoiceSessionRepository()), Clock.systemUTC(),
+                new InMemoryChannelChatRepository());
+        CountDownLatch commandStarted = new CountDownLatch(1);
+        CountDownLatch finishCommand = new CountDownLatch(1);
+        List<Boolean> serverValues = new ArrayList<>();
+        LocalTeamspeakClientSocket socket = new LocalTeamspeakClientSocket() {
+            @Override public void setInputMuted(boolean muted) throws InterruptedException {
+                serverValues.add(muted);
+                commandStarted.countDown();
+                finishCommand.await(2, TimeUnit.SECONDS);
+                Map<String, String> echo = new HashMap<>();
+                echo.put("clid", "7");
+                echo.put("client_input_muted", muted ? "1" : "0");
+                gateway.onClientChanged(new ClientUpdatedEvent(echo));
+            }
+        };
+        socket.setClientId(7);
+        setField(gateway, "socket", socket);
+        setField(gateway, "status", ConnectionStatus.CONNECTED_IN_CHANNEL);
+        gateway.onClientJoin(new ClientJoinEvent(clientMap(7, 42, "local")));
+        List<TeamSpeakActivity> activities = new ArrayList<>();
+        gateway.addActivityListener(activities::add);
+        try {
+            gateway.toggleMicrophoneMute();
+            assertTrue(gateway.snapshot().getClients().get(7).isInputMuted());
+            assertTrue(commandStarted.await(2, TimeUnit.SECONDS));
+            gateway.toggleMicrophoneMute();
+            assertFalse(gateway.snapshot().getClients().get(7).isInputMuted());
+            gateway.toggleMicrophoneMute();
+            assertTrue(gateway.snapshot().getClients().get(7).isInputMuted());
+            gateway.toggleMicrophoneMute();
+            assertFalse(gateway.snapshot().getClients().get(7).isInputMuted());
+            assertEquals(4, activities.size());
+            assertEquals(TeamSpeakActivity.Type.MICROPHONE_MUTED, activities.get(0).getType());
+            assertEquals(TeamSpeakActivity.Type.MICROPHONE_UNMUTED, activities.get(1).getType());
+            assertEquals(TeamSpeakActivity.Type.MICROPHONE_MUTED, activities.get(2).getType());
+            assertEquals(TeamSpeakActivity.Type.MICROPHONE_UNMUTED, activities.get(3).getType());
+            finishCommand.countDown();
+            Field io = TeamSpeakGateway.class.getDeclaredField("ioExecutor");
+            io.setAccessible(true);
+            ((ExecutorService) io.get(gateway)).submit(() -> { }).get(2, TimeUnit.SECONDS);
+            assertEquals(java.util.Arrays.asList(true, false), serverValues);
+            assertEquals(4, activities.size());
+            assertFalse(gateway.snapshot().getClients().get(7).isInputMuted());
+        } finally {
+            finishCommand.countDown();
             gateway.close();
         }
     }

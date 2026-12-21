@@ -29,6 +29,8 @@ final class UiText {
         put("voice.time", "Voice time", "Tiempo en voz", "语音时间");
         put("status.disconnected", "Disconnected", "Desconectado", "未连接");
         put("status.disconnected.detail", "Connect a server to view its channels", "Conecta un servidor para ver sus canales", "连接服务器以查看频道");
+        put("status.reconnecting", "Reconnecting", "Reconectando", "正在重新连接");
+        put("reconnecting", "Connection lost. Reconnecting automatically…", "Se perdió la conexión. Reconectando automáticamente…", "连接已断开，正在自动重新连接…");
         put("status.connecting", "Connecting", "Conectando", "正在连接");
         put("status.connected.active", "Connected · active channel", "Conectado · canal activo", "已连接 · 活跃频道");
         put("status.connected.none", "Connected · no channel", "Conectado · sin canal", "已连接 · 无频道");

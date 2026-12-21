@@ -75,13 +75,19 @@ public abstract class AbstractTeamspeakClientSocket
     private Consumer<Throwable> exceptionHandler = Throwable::printStackTrace;
 
     private Identity identity = null;
-    private ClientConnectionState connectionState = null;
+    private volatile ClientConnectionState connectionState = null;
     private PacketTransformation transformation = new InitPacketTransformation();
     private PacketHandler handler;
 
     private int clientId = 0;
 
     private long lastResponse;
+    private long connectionTimeout;
+
+    public void setConnectionTimeout(long millis) {
+        if (millis <= 0) throw new IllegalArgumentException("millis");
+        connectionTimeout = millis;
+    }
     private long lastPing;
 
     // RTT
@@ -190,8 +196,10 @@ public abstract class AbstractTeamspeakClientSocket
 
                 if (state == ClientConnectionState.DISCONNECTED && !initialState)
                     onDisconnect();
-                else if (state == ClientConnectionState.CONNECTED && !initialState)
+                else if (state == ClientConnectionState.CONNECTED && !initialState) {
+                    lastResponse = System.currentTimeMillis();
                     onConnect();
+                }
 
                 Ts3Debugging.debug("State changed: " + state.name());
             }
@@ -628,7 +636,7 @@ public abstract class AbstractTeamspeakClientSocket
                 networkPacket = readNetworkPacket((int) timeout);
             } catch (SocketTimeoutException e) {
                 if (getState() == ClientConnectionState.CONNECTED) {
-                    if (System.currentTimeMillis() - lastResponse >= TIMEOUT) {
+                    if (System.currentTimeMillis() - lastResponse >= (connectionTimeout > 0 ? connectionTimeout : TIMEOUT)) {
                         Ts3Debugging.debug("Connection timed out.");
                         setState(ClientConnectionState.DISCONNECTED); // Timeout
                     } else {

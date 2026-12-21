@@ -52,7 +52,8 @@ public class LocalTeamspeakClientSocket
     private Microphone microphone;
     private HighPrecisionTimer microphoneThread;
 
-    private List<TS3Listener> listeners = new LinkedList<>();
+    private final List<TS3Listener> listeners = new CopyOnWriteArrayList<>();
+    private Map<String, String> disconnectDetails = Collections.emptyMap();
 
     private Integer serverId = null;
 
@@ -87,15 +88,13 @@ public class LocalTeamspeakClientSocket
                     throws CommandProcessException {
                 int clientId = Integer.parseInt(command.get("clid").getValue());
                 if (clientId == getClientId()) {
+                    disconnectDetails = command.toMap();
                     try {
                         setState(ClientConnectionState.DISCONNECTED);
                     } catch (Exception e) {
                         throw new RuntimeException(e);
                     }
 
-
-                    DisconnectedEvent e = new DisconnectedEvent(command.toMap());
-                    commandExecutionService.submit(() -> listeners.forEach(e::fire));
                 } else {
                     ClientLeaveEvent e = new ClientLeaveEvent(command.toMap());
                     commandExecutionService.submit(() -> listeners.forEach(e::fire));
@@ -151,6 +150,11 @@ public class LocalTeamspeakClientSocket
 
     public void setCommandExecutorService(ExecutorService executorService) {
         this.commandExecutionService = executorService;
+    }
+
+    /** Wait for callbacks already submitted to the default serial event executor. */
+    public void awaitEventDispatch() throws InterruptedException, ExecutionException {
+        commandExecutionService.submit(() -> { }).get();
     }
 
     /**
@@ -290,6 +294,8 @@ public class LocalTeamspeakClientSocket
 
     @Override
     protected void onDisconnect() {
+        Map<String, String> details = new HashMap<>(disconnectDetails);
+        details.putIfAbsent("clid", Integer.toString(getClientId()));
         super.onDisconnect();
 
         synchronized (commandSendLock) {
@@ -302,8 +308,12 @@ public class LocalTeamspeakClientSocket
         }
 
         serverId = null;
-
         remote = null;
+        DisconnectedEvent event = new DisconnectedEvent(details);
+        disconnectDetails = Collections.emptyMap();
+        if (!commandExecutionService.isShutdown()) {
+            commandExecutionService.submit(() -> listeners.forEach(event::fire));
+        }
     }
 
     /**
@@ -425,7 +435,8 @@ public class LocalTeamspeakClientSocket
 
     @Override
     public void close() throws IOException {
-        socket.close();
+        DatagramSocket current = socket;
+        if (current != null) current.close();
         commandExecutionService.shutdown();
     }
 
@@ -1185,8 +1196,15 @@ public class LocalTeamspeakClientSocket
      */
     public Iterable<Client> listClients()
             throws IOException, TimeoutException, InterruptedException, CommandException {
-        Command command = new SingleCommand("clientlist", ProtocolRole.CLIENT);
+        return listClients(false);
+    }
 
+    public Iterable<Client> listClients(boolean includeUid)
+            throws IOException, TimeoutException, InterruptedException, CommandException {
+        CommandOption uid = new CommandOption("uid");
+        uid.set(includeUid);
+        Command command = new SingleCommand("clientlist", ProtocolRole.CLIENT);
+        if (includeUid) command.add(uid);
         return executeCommand(command, x -> new Client(x.toMap())).get();
     }
 

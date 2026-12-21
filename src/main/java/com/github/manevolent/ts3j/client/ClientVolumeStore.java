@@ -24,7 +24,13 @@ final class ClientVolumeStore {
 
     double get(String serverId, ClientView client) {
         if (client == null) return DEFAULT_DB;
-        return get(serverId, client.getStableIdentity());
+        String identity = client.getStableIdentity();
+        double saved = preferences.getDouble(key(serverId, identity), Double.NaN);
+        if (!Double.isNaN(saved)) return saved;
+        String nicknameIdentity = "nickname:" + client.getNickname();
+        String aliasOwner = preferences.get(aliasKey(serverId, nicknameIdentity), "");
+        if (!aliasOwner.isEmpty() && !aliasOwner.equals(identity)) return DEFAULT_DB;
+        return get(serverId, nicknameIdentity);
     }
 
     double get(String serverId, String stableIdentity) {
@@ -33,7 +39,19 @@ final class ClientVolumeStore {
 
     void set(String serverId, ClientView client, double decibels) {
         if (client == null) return;
-        set(serverId, client.getStableIdentity(), decibels);
+        String identity = client.getStableIdentity();
+        String nicknameIdentity = "nickname:" + client.getNickname();
+        double bounded = Math.max(-50.0D, Math.min(20.0D, decibels));
+        preferences.putDouble(key(serverId, identity), bounded);
+        preferences.putDouble(key(serverId, nicknameIdentity), bounded);
+        if (client.getUniqueIdentifier().isEmpty()) {
+            // If this notification omitted the UID, update any known alias too.
+            String knownOwner = preferences.get(aliasKey(serverId, nicknameIdentity), "");
+            if (!knownOwner.isEmpty()) preferences.putDouble(key(serverId, knownOwner), bounded);
+        } else {
+            preferences.put(aliasKey(serverId, nicknameIdentity), identity);
+        }
+        flush();
     }
 
     void set(String serverId, String stableIdentity, double decibels) {
@@ -46,6 +64,10 @@ final class ClientVolumeStore {
 
     boolean isModified(String serverId, ClientView client) {
         return Math.abs(get(serverId, client)) >= 0.05D;
+    }
+
+    private static String aliasKey(String serverId, String nicknameIdentity) {
+        return "a-" + digest((serverId == null ? "" : serverId) + "\u0000" + nicknameIdentity);
     }
 
     private static String key(String serverId, String stableIdentity) {

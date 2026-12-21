@@ -22,7 +22,22 @@ public final class TeamSpeakActivity {
         AWAY_DISABLED,
         CHAT_RECEIVED,
         CHAT_SENT,
-        POKE
+        POKE;
+
+        boolean isImmediateFeedback() {
+            switch (this) {
+                case MICROPHONE_MUTED:
+                case MICROPHONE_UNMUTED:
+                case AUDIO_MUTED:
+                case AUDIO_UNMUTED:
+                case AWAY_ENABLED:
+                case AWAY_DISABLED:
+                case CHAT_SENT:
+                    return true;
+                default:
+                    return false;
+            }
+        }
     }
 
     private final Type type;

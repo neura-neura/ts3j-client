@@ -2,6 +2,16 @@ package com.github.manevolent.ts3j.client;
 
 import org.junit.Test;
 
+import javax.sound.sampled.Clip;
+import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Map;
+import java.util.Arrays;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
+
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -98,6 +108,83 @@ public class VoiceNotificationServiceTest {
         assertEquals(-5000, littleEndianShort(quieter, 46));
         assertEquals('R', quieter[0]);
         assertEquals('W', quieter[8]);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void immediateCuesInterruptPlaybackAndDiscardSupersededWork() throws Exception {
+        VoiceNotificationService service = new VoiceNotificationService(UiLanguage.ENGLISH, true);
+        Field cacheField = VoiceNotificationService.class.getDeclaredField("immediateClips");
+        cacheField.setAccessible(true);
+        Map<String, Clip> cache = (Map<String, Clip>) cacheField.get(service);
+        List<String> playback = new ArrayList<>();
+        cache.put("mic_muted.wav", recordingClip("mute", playback));
+        cache.put("mic_activated.wav", recordingClip("unmute", playback));
+        Field executorField = VoiceNotificationService.class.getDeclaredField("immediateExecutor");
+        executorField.setAccessible(true);
+        ExecutorService executor = (ExecutorService) executorField.get(service);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            TeamSpeakActivity mute = new TeamSpeakActivity(TeamSpeakActivity.Type.MICROPHONE_MUTED,
+                    "", "", "", "server");
+            TeamSpeakActivity unmute = new TeamSpeakActivity(TeamSpeakActivity.Type.MICROPHONE_UNMUTED,
+                    "", "", "", "server");
+            service.enqueue(mute);
+            executor.submit(() -> { }).get(2, TimeUnit.SECONDS);
+            assertEquals(Arrays.asList("start mute"), playback);
+
+            executor.submit(() -> {
+                try { release.await(2, TimeUnit.SECONDS); }
+                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            });
+            service.enqueue(unmute);
+            service.enqueue(mute);
+            service.enqueue(unmute);
+            release.countDown();
+            executor.submit(() -> { }).get(2, TimeUnit.SECONDS);
+            assertEquals(Arrays.asList("start mute", "stop mute", "start unmute"), playback);
+        } finally {
+            release.countDown();
+            service.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void fixedAnnouncementsPlayThePreloadedWave() throws Exception {
+        VoiceNotificationService service = new VoiceNotificationService(UiLanguage.ENGLISH, true);
+        Field cacheField = VoiceNotificationService.class.getDeclaredField("announcementClips");
+        cacheField.setAccessible(true);
+        Map<String, Clip> cache = (Map<String, Clip>) cacheField.get(service);
+        List<String> playback = new ArrayList<>();
+        cache.put("connected.wav", recordingClip("connected", playback));
+        Field executorField = VoiceNotificationService.class.getDeclaredField("executor");
+        executorField.setAccessible(true);
+        ExecutorService executor = (ExecutorService) executorField.get(service);
+        try {
+            service.enqueue(new TeamSpeakActivity(TeamSpeakActivity.Type.CONNECTED,
+                    "", "", "", "server"));
+            executor.submit(() -> { }).get(2, TimeUnit.SECONDS);
+            assertEquals(Arrays.asList("start connected", "stop connected"), playback);
+        } finally {
+            service.close();
+        }
+    }
+
+    private static Clip recordingClip(String name, List<String> playback) {
+        return (Clip) Proxy.newProxyInstance(Clip.class.getClassLoader(), new Class<?>[]{Clip.class},
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "isOpen": return true;
+                        case "getFramePosition": return 1;
+                        case "getFrameLength": return 1;
+                        case "getMicrosecondLength": return 1000L;
+                        case "start": playback.add("start " + name); return null;
+                        case "stop": playback.add("stop " + name); return null;
+                        case "getControl": throw new IllegalArgumentException("no volume control");
+                        default: return null;
+                    }
+                });
     }
 
     private static byte[] tinyWave(short... samples) {

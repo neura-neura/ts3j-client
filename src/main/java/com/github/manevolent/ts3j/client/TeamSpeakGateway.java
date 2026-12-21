@@ -15,6 +15,7 @@ import com.github.manevolent.ts3j.event.ClientUpdatedEvent;
 import com.github.manevolent.ts3j.event.ConnectedEvent;
 import com.github.manevolent.ts3j.event.DisconnectedEvent;
 import com.github.manevolent.ts3j.event.TS3Listener;
+import com.github.manevolent.ts3j.event.TS3Event;
 import com.github.manevolent.ts3j.event.TextMessageEvent;
 import com.github.manevolent.ts3j.api.TextMessageTargetMode;
 import com.github.manevolent.ts3j.identity.LocalIdentity;
@@ -105,6 +106,7 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
     private final Map<Integer, Integer> channelHistoryBoundaries = new HashMap<>();
     private final Map<String, Instant> recentEventSignatures = new HashMap<>();
     private final Map<String, Instant> recentActivitySignatures = new HashMap<>();
+    private final Map<String, PendingFlagUpdate> pendingClientFlags = new HashMap<>();
     private final Map<SessionKey, PendingSessionMarker> pendingSessionMarkers = new HashMap<>();
     private final Map<SessionKey, PendingServerSessionMarker> pendingServerSessionMarkers = new HashMap<>();
     private final Map<SessionKey, Instant> latestServerSessionStarts = new HashMap<>();
@@ -129,6 +131,12 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
     /** True when the server accepted the connection but hid one or more listings. */
     private volatile boolean permissionsLimited;
     private volatile boolean closed;
+    private long connectionGeneration;
+    private int resumeChannelId = -1;
+    private ClientView resumeClient;
+    private boolean reconnecting;
+    private boolean handshakeComplete;
+    private TS3Listener socketListener;
 
     public TeamSpeakGateway(VoiceSessionCoordinator sessions) {
         this(sessions, Clock.systemUTC(), new FileChannelChatRepository(defaultChatHistoryDirectory()));
@@ -237,11 +245,20 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
     public synchronized void connect(final ConnectionConfig connectionConfig) {
         if (closed) throw new IllegalStateException("gateway is closed");
         if (status == ConnectionStatus.CONNECTING
+                || status == ConnectionStatus.RECONNECTING
                 || status == ConnectionStatus.CONNECTED_NO_CHANNEL
                 || status == ConnectionStatus.CONNECTED_IN_CHANNEL) {
             return;
         }
         if (connectionConfig == null) throw new IllegalArgumentException("connectionConfig");
+        connectionGeneration++;
+        reconnecting = false;
+        resumeChannelId = -1;
+        resumeClient = null;
+        beginConnection(connectionConfig);
+    }
+
+    private void beginConnection(final ConnectionConfig connectionConfig) {
         config = connectionConfig;
         serverAuthorityEnabled = true;
         // Session starts are no longer persisted by each desktop instance.
@@ -255,7 +272,7 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
         sessions.reconcile(connectionConfig.serverId(),
                 Collections.<Integer, java.util.Collection<Integer>>emptyMap(), clock.instant(),
                 gatewayEventId("connection-reset", Collections.<String, String>emptyMap()), 0L);
-        status = ConnectionStatus.CONNECTING;
+        status = reconnecting ? ConnectionStatus.RECONNECTING : ConnectionStatus.CONNECTING;
         errorMessage = "";
         chatHistoryWarning = "";
         permissionsLimited = false;
@@ -275,14 +292,18 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
         publish();
 
         final LocalTeamspeakClientSocket nextSocket = new LocalTeamspeakClientSocket();
-        nextSocket.addListener(this);
+        socketListener = listenerFor(nextSocket);
+        nextSocket.addListener(socketListener);
+        handshakeComplete = false;
+        nextSocket.setConnectionTimeout(12000L);
         nextSocket.setNickname(connectionConfig.getNickname());
         nextSocket.setOption("client.meta_data", CLIENT_SESSION_METADATA);
         final TeamSpeakAudioBridge nextAudioBridge = audioDeviceService == null ? null
                 : new TeamSpeakAudioBridge(audioDeviceService, this::currentVoiceCodec,
                         this::currentVoiceVolumeDb);
         if (nextAudioBridge != null) {
-            nextAudioBridge.setMuted(false);
+            nextAudioBridge.setMuted(reconnecting && resumeClient != null && resumeClient.isInputMuted());
+            nextAudioBridge.setOutputMuted(reconnecting && resumeClient != null && resumeClient.isOutputMuted());
             audioDeviceService.clearCaptureFrames();
             nextSocket.setMicrophone(nextAudioBridge);
             nextSocket.setVoiceHandler(packet -> {
@@ -297,72 +318,127 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
             @Override
             public void run() {
                 try {
+                    if (socket != nextSocket || closed) return;
                     nextSocket.setIdentity(loadIdentity());
+                    if (socket != nextSocket || closed) return;
                     nextSocket.connect(new InetSocketAddress(connectionConfig.getHost(),
                             connectionConfig.getPort()), connectionConfig.getPassword(), 15000L);
                     // onConnected schedules subscription/refresh on this same single
                     // executor after connect() returns, avoiding listener deadlock.
                 } catch (Throwable error) {
                     synchronized (TeamSpeakGateway.this) {
-                        status = ConnectionStatus.ERROR;
-                        serverAuthorityEnabled = false;
-                        errorMessage = friendlyMessage(error);
-                        sessionStateReady = false;
-                        if (audioBridge == nextAudioBridge) {
-                            if (audioBridge != null) audioBridge.close();
-                            audioBridge = null;
+                        if (socket != nextSocket) return;
+                        boolean retry = reconnecting && !closed;
+                        releaseConnection(nextSocket);
+                        if (retry) scheduleReconnect();
+                        else {
+                            status = ConnectionStatus.ERROR;
+                            errorMessage = friendlyMessage(error);
                         }
+                        publish();
                     }
-                    publish();
-                    closeSocket(nextSocket);
+                } finally {
+                    if (socket != nextSocket) closeSocket(nextSocket);
                 }
             }
         });
     }
 
-    public synchronized void disconnect() {
-        final LocalTeamspeakClientSocket current = socket;
-        if (current == null || status == ConnectionStatus.DISCONNECTED) return;
-        ioExecutor.submit(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    current.disconnect();
-                } catch (Throwable error) {
-                    synchronized (TeamSpeakGateway.this) {
-                        errorMessage = friendlyMessage(error);
-                    }
-                } finally {
-                    closeSocket(current);
-                    synchronized (TeamSpeakGateway.this) {
-                        if (socket == current) {
-                            socket = null;
-                            status = ConnectionStatus.DISCONNECTED;
-                            serverAuthorityEnabled = false;
-                            currentChannelId = -1;
-                            clients.clear();
-                            channels.clear();
-                            channelMessages.clear();
-                            channelHistoryBoundaries.clear();
-                            chatHistoryWarning = "";
-                            permissionsLimited = false;
-                            pendingSessionMarkers.clear();
-                            pendingServerSessionMarkers.clear();
-                            latestServerSessionStarts.clear();
-                            pendingSessionMarkerRequests.clear();
-                            pendingSessionChannelRequests.clear();
-                            recentSessionMarkerSends.clear();
-                            recentSessionMarkerPeerRequests.clear();
-                            if (audioBridge != null) audioBridge.close();
-                            audioBridge = null;
-                            initialSync = false;
-                            sessionStateReady = true;
-                        }
-                    }
-                    publish();
+    private TS3Listener listenerFor(LocalTeamspeakClientSocket expected) {
+        return new TS3Listener() {
+            private void dispatch(TS3Event event) {
+                synchronized (TeamSpeakGateway.this) {
+                    if (socket == expected && !closed) event.fire(TeamSpeakGateway.this);
                 }
             }
-        });
+            @Override public void onConnected(ConnectedEvent event) { dispatch(event); }
+            @Override public void onDisconnected(DisconnectedEvent event) { dispatch(event); }
+            @Override public void onTextMessage(TextMessageEvent event) { dispatch(event); }
+            @Override public void onChannelList(ChannelListEvent event) { dispatch(event); }
+            @Override public void onChannelCreate(ChannelCreateEvent event) { dispatch(event); }
+            @Override public void onChannelEdit(ChannelEditedEvent event) { dispatch(event); }
+            @Override public void onChannelDeleted(ChannelDeletedEvent event) { dispatch(event); }
+            @Override public void onClientJoin(ClientJoinEvent event) { dispatch(event); }
+            @Override public void onClientMoved(ClientMovedEvent event) { dispatch(event); }
+            @Override public void onClientLeave(ClientLeaveEvent event) { dispatch(event); }
+            @Override public void onClientChanged(ClientUpdatedEvent event) { dispatch(event); }
+            @Override public void onClientPoke(ClientPokeEvent event) { dispatch(event); }
+        };
+    }
+
+    public synchronized void disconnect() {
+        connectionGeneration++;
+        reconnecting = false;
+        resumeChannelId = -1;
+        resumeClient = null;
+        LocalTeamspeakClientSocket current = socket;
+        boolean connected = status == ConnectionStatus.CONNECTED_IN_CHANNEL
+                || status == ConnectionStatus.CONNECTED_NO_CHANNEL;
+        if (current != null) {
+            current.removeListener(socketListener);
+            if (current.isConnected()) {
+                ioExecutor.submit(() -> {
+                    try { current.disconnect(); }
+                    catch (Exception ignored) { }
+                    finally { closeSocket(current); }
+                });
+            } else closeSocket(current);
+        }
+        clearConnectionState();
+        status = ConnectionStatus.DISCONNECTED;
+        errorMessage = "";
+        if (connected) emitActivity(activity(TeamSpeakActivity.Type.DISCONNECTED, "", "", ""));
+        publish();
+    }
+
+    private void releaseConnection(LocalTeamspeakClientSocket current) {
+        current.removeListener(socketListener);
+        closeSocket(current);
+        clearConnectionState();
+    }
+
+    private void clearConnectionState() {
+        socket = null;
+        socketListener = null;
+        handshakeComplete = false;
+        serverAuthorityEnabled = false;
+        currentChannelId = -1;
+        clients.clear();
+        nonUserClientIds.clear();
+        channels.clear();
+        channelMessages.clear();
+        channelHistoryBoundaries.clear();
+        chatHistoryWarning = "";
+        permissionsLimited = false;
+        pendingSessionMarkers.clear();
+        pendingServerSessionMarkers.clear();
+        latestServerSessionStarts.clear();
+        pendingSessionMarkerRequests.clear();
+        pendingSessionChannelRequests.clear();
+        recentSessionMarkerSends.clear();
+        recentSessionMarkerPeerRequests.clear();
+        recentEventSignatures.clear();
+        recentActivitySignatures.clear();
+        pendingClientFlags.clear();
+        if (audioBridge != null) audioBridge.close();
+        audioBridge = null;
+        initialSync = false;
+        sessionStateReady = false;
+        if (config != null) sessions.reconcile(config.serverId(), Collections.emptyMap(), clock.instant(),
+                gatewayEventId("connection-reset", Collections.emptyMap()), 0L);
+    }
+
+    private void scheduleReconnect() {
+        reconnecting = true;
+        status = ConnectionStatus.RECONNECTING;
+        errorMessage = "";
+        long generation = connectionGeneration;
+        sessionMarkerRetryExecutor.schedule(() -> {
+            synchronized (TeamSpeakGateway.this) {
+                if (closed || generation != connectionGeneration || !reconnecting || socket != null) return;
+                beginConnection(config);
+            }
+        }, 3, TimeUnit.SECONDS);
     }
 
     /** The full-client protocol exposes the away flag through clientupdate. */
@@ -375,9 +451,8 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
     public boolean supportsAudioMute() { return true; }
 
     /**
-     * Toggles the away flag of the local TeamSpeak client. The server echoes
-     * the accepted value through notifyclientupdated, while the gateway also
-     * updates its local immutable snapshot after the command acknowledgement.
+     * Local controls update immediately. The queued command confirms the
+     * requested state on the server and rolls back if it is rejected.
      */
     public synchronized void toggleAwayStatus() {
         ClientView local = requireLocalClient();
@@ -396,7 +471,6 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
 
     public synchronized void setMicrophoneMuted(boolean muted) {
         requireLocalClient();
-        if (audioBridge != null) audioBridge.setMuted(muted);
         queueClientFlagUpdate("client_input_muted", muted);
     }
 
@@ -407,7 +481,6 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
 
     public synchronized void setAudioMuted(boolean muted) {
         requireLocalClient();
-        if (audioBridge != null) audioBridge.setOutputMuted(muted);
         queueClientFlagUpdate("client_output_muted", muted);
     }
 
@@ -425,8 +498,34 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
     }
 
     private void queueClientFlagUpdate(final String property, final boolean value) {
+        ClientView local = requireLocalClient();
+        if (!flagChanged(local, property, value)) return;
         final LocalTeamspeakClientSocket expectedSocket = socket;
-        ioExecutor.submit(() -> {
+        PendingFlagUpdate pending = pendingClientFlags.get(property);
+        boolean startWorker = pending == null;
+        if (startWorker) {
+            pending = new PendingFlagUpdate(!value);
+            pendingClientFlags.put(property, pending);
+        }
+        pending.desired = value;
+        applyLocalClientFlag(property, value);
+        emitActivity(activityForClientFlag(property, value));
+        publish();
+        if (startWorker) {
+            PendingFlagUpdate update = pending;
+            ioExecutor.submit(() -> sendPendingClientFlag(expectedSocket, property, update));
+        }
+    }
+
+    private void sendPendingClientFlag(LocalTeamspeakClientSocket expectedSocket, String property,
+                                       PendingFlagUpdate update) {
+        while (true) {
+            boolean value;
+            synchronized (this) {
+                if (socket != expectedSocket || pendingClientFlags.get(property) != update) return;
+                value = update.desired;
+            }
+            Throwable failure = null;
             try {
                 if ("client_away".equals(property)) {
                     expectedSocket.setAway(value);
@@ -434,26 +533,45 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
                     expectedSocket.setInputMuted(value);
                 } else if ("client_output_muted".equals(property)) {
                     expectedSocket.setOutputMuted(value);
-                } else {
-                    throw new IllegalArgumentException("Propiedad de cliente no soportada: " + property);
                 }
-                synchronized (TeamSpeakGateway.this) {
-                    if (socket == expectedSocket) {
-                        ClientView before = clients.get(expectedSocket.getClientId());
-                        applyLocalClientFlag(property, value);
-                        if (before != null && flagChanged(before, property, value)) {
-                            emitActivity(activityForClientFlag(property, value));
-                        }
-                    }
-                }
-                publish();
             } catch (Throwable error) {
-                synchronized (TeamSpeakGateway.this) {
-                    errorMessage = friendlyMessage(error);
-                }
-                publish();
+                failure = error;
             }
-        });
+            try {
+                // Old echoes are handled while the optimistic state is still
+                // pending, even if the command response arrived first.
+                expectedSocket.awaitEventDispatch();
+            } catch (Exception ignored) {
+                // A closed transport will invalidate this pending update.
+            }
+            synchronized (this) {
+                if (socket != expectedSocket || pendingClientFlags.get(property) != update) return;
+                if (failure == null) update.confirmed = value;
+                if (update.desired != value && update.desired != update.confirmed) continue;
+                pendingClientFlags.remove(property);
+                if (failure != null && update.desired == value) errorMessage = friendlyMessage(failure);
+                applyLocalClientFlag(property, update.confirmed);
+                publish();
+                return;
+            }
+        }
+    }
+
+    private boolean requestedClientFlag(String property, boolean serverValue) {
+        PendingFlagUpdate update = pendingClientFlags.get(property);
+        if (update == null) return serverValue;
+        update.confirmed = serverValue;
+        return update.desired;
+    }
+
+    private static final class PendingFlagUpdate {
+        private boolean confirmed;
+        private boolean desired;
+
+        private PendingFlagUpdate(boolean confirmed) {
+            this.confirmed = confirmed;
+            this.desired = confirmed;
+        }
     }
 
     private void applyLocalClientFlag(String property, boolean value) {
@@ -522,12 +640,14 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
                         channelId, sender, message, clock.instant());
                 boolean appended;
                 synchronized (TeamSpeakGateway.this) {
+                    if (socket != current) return;
                     appended = appendChannelMessageIfNew(localMessage);
                 }
                 if (appended) persistChannelMessage(serverId, localMessage);
                 publish();
             } catch (Throwable error) {
                 synchronized (TeamSpeakGateway.this) {
+                    if (socket != current) return;
                     errorMessage = friendlyMessage(error);
                 }
                 publish();
@@ -536,32 +656,51 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
     }
 
     @Override
-    public void onConnected(ConnectedEvent event) {
-        synchronized (this) {
-            status = ConnectionStatus.CONNECTED_NO_CHANNEL;
-            errorMessage = "";
-        }
-        emitActivity(activity(TeamSpeakActivity.Type.CONNECTED, "", "", ""));
-        publish();
-        ioExecutor.submit(new Runnable() {
-            @Override
-            public void run() {
-                LocalTeamspeakClientSocket current = socket;
-                if (current == null) return;
+    public synchronized void onConnected(ConnectedEvent event) {
+        final LocalTeamspeakClientSocket current = socket;
+        if (current == null || closed) return;
+        handshakeComplete = true;
+        final int channelToRestore = resumeChannelId;
+        final ClientView clientToRestore = resumeClient;
+        ioExecutor.submit(() -> {
+            if (socket != current || closed) return;
+            try {
                 try {
-                    try {
-                        current.subscribeAll();
-                    } catch (Throwable error) {
-                        if (!isInsufficientClientPermissions(error)) throw error;
-                        // Some restricted server groups can subscribe to the
-                        // visible channel but cannot list every channel. The
-                        // notify events and the current-client fallback below
-                        // still provide a useful connected view.
-                        permissionsLimited = true;
-                    }
-                    refreshFromServer(current);
+                    current.subscribeAll();
                 } catch (Throwable error) {
-                    synchronized (TeamSpeakGateway.this) {
+                    if (!isInsufficientClientPermissions(error)) throw error;
+                    permissionsLimited = true;
+                }
+                if (channelToRestore >= 0 && currentChannelId != channelToRestore) {
+                    try {
+                        current.clientMove(current.getClientId(), channelToRestore, null);
+                    } catch (com.github.manevolent.ts3j.command.CommandException denied) {
+                        // The channel may have been deleted or require a password.
+                        // Stay connected in the channel the server assigned.
+                    }
+                }
+                if (clientToRestore != null) {
+                    if (clientToRestore.isInputMuted()) current.setInputMuted(true);
+                    if (clientToRestore.isOutputMuted()) current.setOutputMuted(true);
+                    if (clientToRestore.isAway()) current.setAway(true);
+                }
+                refreshFromServer(current);
+                synchronized (TeamSpeakGateway.this) {
+                    if (socket != current || closed) return;
+                    reconnecting = false;
+                    resumeChannelId = -1;
+                    resumeClient = null;
+                    errorMessage = "";
+                    emitActivity(activity(TeamSpeakActivity.Type.CONNECTED, "", "", ""));
+                    publish();
+                }
+            } catch (Throwable error) {
+                synchronized (TeamSpeakGateway.this) {
+                    if (socket != current) return;
+                    boolean retry = reconnecting && !closed;
+                    releaseConnection(current);
+                    if (retry) scheduleReconnect();
+                    else {
                         status = ConnectionStatus.ERROR;
                         errorMessage = friendlyMessage(error);
                     }
@@ -574,9 +713,14 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
     @Override
     public void onTextMessage(TextMessageEvent event) {
         if (event == null) return;
+        if (startsWithControlPrefix(event.getMessage(), SERVER_SESSION_MARKER_PREFIX)) {
+            // The active desktop reads authoritative timers over HTTP. Ignore any
+            // leftover control traffic from older services, including malformed markers.
+            if (!isServerAuthorityEnabled()) consumeServerSessionMarker(event);
+            return;
+        }
         if (event.getTargetMode() == TextMessageTargetMode.CLIENT
                 || event.getTargetMode() == TextMessageTargetMode.CHANNEL) {
-            if (consumeServerSessionMarker(event)) return;
             if (!isServerAuthorityEnabled()) {
                 if (consumeSessionMarker(event)) return;
                 if (consumeSessionMarkerRequest(event)) return;
@@ -1329,6 +1473,8 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
                 List<ChannelTextMessage> messages = entry.getValue() == null
                         ? new ArrayList<ChannelTextMessage>()
                         : new ArrayList<>(entry.getValue());
+                messages.removeIf(message -> isLegacySessionControlMessage(message.getMessage())
+                        || startsWithControlPrefix(message.getMessage(), SERVER_SESSION_MARKER_PREFIX));
                 while (messages.size() > MAX_CHAT_MESSAGES) messages.remove(0);
                 if (!messages.isEmpty()) {
                     channelMessages.put(entry.getKey(), messages);
@@ -1361,9 +1507,13 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
     }
 
     private static boolean isLegacySessionControlMessage(String message) {
-        return message != null && (message.startsWith(SESSION_MARKER_PREFIX)
-                || message.startsWith(SESSION_MARKER_REQUEST_PREFIX)
-                || message.startsWith(SESSION_CHANNEL_REQUEST_PREFIX));
+        return startsWithControlPrefix(message, SESSION_MARKER_PREFIX)
+                || startsWithControlPrefix(message, SESSION_MARKER_REQUEST_PREFIX)
+                || startsWithControlPrefix(message, SESSION_CHANNEL_REQUEST_PREFIX);
+    }
+
+    private static boolean startsWithControlPrefix(String message, String prefix) {
+        return message != null && message.regionMatches(true, 0, prefix, 0, prefix.length());
     }
 
     private void refreshFromServer(LocalTeamspeakClientSocket current) throws Exception {
@@ -1383,7 +1533,14 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
         Map<Integer, ClientView> loadedClients = new HashMap<>();
         boolean clientListLoaded = false;
         try {
-            for (Client client : current.listClients()) {
+            Iterable<Client> listedClients;
+            try {
+                listedClients = current.listClients(true);
+            } catch (com.github.manevolent.ts3j.command.CommandException unsupported) {
+                if (isInsufficientClientPermissions(unsupported)) throw unsupported;
+                listedClients = current.listClients();
+            }
+            for (Client client : listedClients) {
                 ClientView view = toClient(client);
                 // ServerQuery connections are protocol helpers, not people in
                 // the voice room. Excluding them here keeps the occupancy
@@ -1391,6 +1548,12 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
                 if (!isRealClient(view)) {
                     nonUserClientIds.add(view.getId());
                     continue;
+                }
+                if (view.getUniqueIdentifier().isEmpty()) {
+                    try {
+                        Client detail = current.getClientInfo(view.getId());
+                        if (detail != null) view = preserveClientIdentity(view, toClient(detail));
+                    } catch (Exception ignored) { }
                 }
                 loadedClients.put(view.getId(), view);
             }
@@ -1428,6 +1591,7 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
 
         Map<Integer, ClientView> effectiveClients;
         synchronized (this) {
+            if (socket != current) return;
             if (channelListLoaded) {
                 channels.clear();
                 channels.putAll(loadedChannels);
@@ -1435,6 +1599,7 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
                 channels.put(currentChannelFallback.getId(), currentChannelFallback);
             }
             if (clientListLoaded) {
+                loadedClients.replaceAll((id, view) -> preserveClientIdentity(view, clients.get(id)));
                 clients.clear();
                 clients.putAll(loadedClients);
             } else if (localFallback != null) {
@@ -1442,14 +1607,13 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
             }
             effectiveClients = new HashMap<>(clients);
             currentChannelId = findLocalChannel(current.getClientId());
-            status = currentChannelId >= 0
-                    ? ConnectionStatus.CONNECTED_IN_CHANNEL : ConnectionStatus.CONNECTED_NO_CHANNEL;
             permissionsLimited = limited;
         }
-        if (audioBridge != null) {
+        TeamSpeakAudioBridge activeBridge = audioBridge;
+        if (activeBridge != null && socket == current) {
             ClientView localView = effectiveClients.get(current.getClientId());
-            audioBridge.setMuted(localView != null && localView.isInputMuted());
-            audioBridge.setOutputMuted(localView != null && localView.isOutputMuted());
+            activeBridge.setMuted(localView != null && localView.isInputMuted());
+            activeBridge.setOutputMuted(localView != null && localView.isOutputMuted());
         }
         Map<Integer, List<Integer>> usersByChannel = new TreeMap<>();
         for (ClientView view : effectiveClients.values()) {
@@ -1464,30 +1628,35 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
         }
         Map<Integer, java.util.Collection<Integer>> snapshot = new LinkedHashMap<>();
         snapshot.putAll(usersByChannel);
-        boolean authoritative = isServerAuthorityEnabled();
-        sessions.reconcile(config.serverId(), snapshot, clock.instant(),
-                gatewayEventId("snapshot", Collections.<String, String>emptyMap()), 0L,
-                authoritative ? -1 : current.getClientId());
-        discardPendingSessionMarkersForEmptyChannels(config.serverId(), snapshot);
-        // A marker may have arrived while the snapshot was being assembled.
-        // Apply once before and once after publishing readiness so a marker
-        // queued during the transition cannot be stranded.
-        if (!authoritative) applyPendingSessionMarkers();
-        applyPendingServerSessionMarkers();
-        initialSync = false;
-        sessionStateReady = true;
-        if (!authoritative) applyPendingSessionMarkers();
-        applyPendingServerSessionMarkers();
-        if (!authoritative) {
-            respondToPendingSessionMarkerRequests();
-            requestPeerSessionMarkers(current, effectiveClients);
+        synchronized (this) {
+            if (socket != current) return;
+            boolean authoritative = isServerAuthorityEnabled();
+            sessions.reconcile(config.serverId(), snapshot, clock.instant(),
+                    gatewayEventId("snapshot", Collections.<String, String>emptyMap()), 0L,
+                    authoritative ? -1 : current.getClientId());
+            discardPendingSessionMarkersForEmptyChannels(config.serverId(), snapshot);
+            // A marker may have arrived while the snapshot was being assembled.
+            // Apply once before and once after publishing readiness so a marker
+            // queued during the transition cannot be stranded.
+            if (!authoritative) applyPendingSessionMarkers();
+            applyPendingServerSessionMarkers();
+            initialSync = false;
+            sessionStateReady = true;
+            status = currentChannelId >= 0
+                    ? ConnectionStatus.CONNECTED_IN_CHANNEL : ConnectionStatus.CONNECTED_NO_CHANNEL;
+            if (!authoritative) applyPendingSessionMarkers();
+            applyPendingServerSessionMarkers();
+            if (!authoritative) {
+                respondToPendingSessionMarkerRequests();
+                requestPeerSessionMarkers(current, effectiveClients);
+            }
+            if (!authoritative && currentChannelId >= 0) {
+                queueChannelSessionMarkerRequest(current, currentChannelId);
+                scheduleChannelSessionMarkerRetries(current, currentChannelId);
+                respondToChannelSessionMarkerRequest(currentChannelId);
+            }
+            publish();
         }
-        if (!authoritative && currentChannelId >= 0) {
-            queueChannelSessionMarkerRequest(current, currentChannelId);
-            scheduleChannelSessionMarkerRetries(current, currentChannelId);
-            respondToChannelSessionMarkerRequest(currentChannelId);
-        }
-        publish();
     }
 
     @Override
@@ -1581,8 +1750,12 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
             if (previous != null && previous.getChannelId() != channelId) return;
             previousCurrentChannel = currentChannelId;
             localClient = view.getId() == localClientId();
-            clients.put(view.getId(), view);
+            clients.put(view.getId(), preserveClientIdentity(view, previous));
             if (localClient) currentChannelId = channelId;
+        }
+        if (!sync && view.getUniqueIdentifier().isEmpty() && socket != null) {
+            LocalTeamspeakClientSocket expected = socket;
+            ioExecutor.submit(() -> enrichClientIdentity(expected, view));
         }
         boolean authoritative = isServerAuthorityEnabled();
         if (channelId >= 0 && config != null) {
@@ -1734,9 +1907,21 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
                 boolean outputMuted = hasClientFlag(event.getMap(), "client_output_muted", previous.isOutputMuted());
                 boolean away = hasClientFlag(event.getMap(), "client_away", previous.isAway());
                 boolean localClient = clientId == localClientId();
+                if (localClient) {
+                    if (event.getMap().containsKey("client_input_muted")) {
+                        inputMuted = requestedClientFlag("client_input_muted", inputMuted);
+                    }
+                    if (event.getMap().containsKey("client_output_muted")) {
+                        outputMuted = requestedClientFlag("client_output_muted", outputMuted);
+                    }
+                    if (event.getMap().containsKey("client_away")) {
+                        away = requestedClientFlag("client_away", away);
+                    }
+                }
                 clients.put(clientId, new ClientView(clientId, previous.getChannelId(),
                         raw.getNickname().isEmpty() ? previous.getNickname() : raw.getNickname(),
-                        previous.getUniqueIdentifier(),
+                        raw.getUniqueIdentifier() == null || raw.getUniqueIdentifier().isEmpty()
+                                ? previous.getUniqueIdentifier() : raw.getUniqueIdentifier(),
                         previous.getType(), inputMuted, outputMuted, away));
                 if (!initialSync && localClient) {
                     if (previous.isInputMuted() != inputMuted
@@ -1768,48 +1953,32 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
     }
 
     @Override
-    public void onDisconnected(DisconnectedEvent event) {
-        int localId = localClientId();
-        int channelId;
-        String server = serverName();
-        synchronized (this) {
-            channelId = currentChannelId;
+    public synchronized void onDisconnected(DisconnectedEvent event) {
+        LocalTeamspeakClientSocket current = socket;
+        if (current == null || closed) return;
+        // Initial connection failures are reported by the handshake itself.
+        if (status == ConnectionStatus.CONNECTING && !handshakeComplete) return;
+        boolean lostConnection = event.getReasonId() < 0 || event.getReasonId() == 3;
+        if (lostConnection && !reconnecting) {
+            resumeChannelId = currentChannelId;
+            resumeClient = clients.get(mapInt(event.getMap(), "clid", -1));
         }
-        if (config != null && localId >= 0 && channelId >= 0) {
-            sessions.leave(config.serverId(), channelId, localId, clock.instant(),
-                    gatewayEventId("disconnect", Collections.<String, String>emptyMap()), 0L);
-            clearSessionMarkerNegotiationAfterLeave(config.serverId(), channelId, localId);
-        }
-        synchronized (this) {
+        releaseConnection(current);
+        if (lostConnection) scheduleReconnect();
+        else {
+            reconnecting = false;
+            resumeChannelId = -1;
+            resumeClient = null;
             status = ConnectionStatus.DISCONNECTED;
-            serverAuthorityEnabled = false;
-            currentChannelId = -1;
-            clients.clear();
-            nonUserClientIds.clear();
-            channels.clear();
-            channelMessages.clear();
-            channelHistoryBoundaries.clear();
-            chatHistoryWarning = "";
-            permissionsLimited = false;
-            pendingSessionMarkers.clear();
-            pendingServerSessionMarkers.clear();
-            latestServerSessionStarts.clear();
-            pendingSessionMarkerRequests.clear();
-            recentSessionMarkerSends.clear();
-            recentSessionMarkerPeerRequests.clear();
-            if (audioBridge != null) audioBridge.close();
-            audioBridge = null;
-            initialSync = false;
-            sessionStateReady = true;
         }
-        emitActivity(new TeamSpeakActivity(TeamSpeakActivity.Type.DISCONNECTED,
-                "", "", "", server));
+        emitActivity(activity(TeamSpeakActivity.Type.DISCONNECTED, "", "", ""));
         publish();
     }
 
     private void refreshStatus() {
         synchronized (this) {
-            if (status == ConnectionStatus.ERROR || status == ConnectionStatus.DISCONNECTED) {
+            if (initialSync || status == ConnectionStatus.RECONNECTING
+                    || status == ConnectionStatus.ERROR || status == ConnectionStatus.DISCONNECTED) {
                 publish();
                 return;
             }
@@ -1859,11 +2028,9 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
         if (activity == null || activityListeners.isEmpty()) return;
         Instant now = clock.instant();
         synchronized (this) {
-            // Each local send is a distinct user action even when several
-            // messages share the same sender/channel signature. Other
-            // protocol activities remain protected by the short duplicate
-            // suppression window.
-            if (activity.getType() != TeamSpeakActivity.Type.CHAT_SENT) {
+            // Local clicks and sends are distinct actions, including repeated
+            // transitions that share a signature within two seconds.
+            if (!activity.getType().isImmediateFeedback()) {
                 String signature = activity.signature();
                 Instant previous = recentActivitySignatures.get(signature);
                 recentActivitySignatures.put(signature, now);
@@ -1933,6 +2100,29 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
                 ? previous.getCodec() : codec.name();
         return new ChannelView(channel.getId(), channel.getParentChannelId(), channel.getOrder(),
                 channel.getName(), voice, codecName);
+    }
+
+    private void enrichClientIdentity(LocalTeamspeakClientSocket expected, ClientView joined) {
+        try {
+            if (socket != expected) return;
+            Client detail = expected.getClientInfo(joined.getId());
+            if (detail == null || detail.getUniqueIdentifier().isEmpty()) return;
+            synchronized (this) {
+                ClientView current = clients.get(joined.getId());
+                if (socket != expected || current == null || !current.getNickname().equals(joined.getNickname())) return;
+                clients.put(current.getId(), preserveClientIdentity(current, toClient(detail)));
+                publish();
+            }
+        } catch (Exception ignored) {
+            // Some server groups cannot request clientinfo. Use the nickname until a UID is received.
+        }
+    }
+
+    private static ClientView preserveClientIdentity(ClientView view, ClientView previous) {
+        if (previous == null || !view.getUniqueIdentifier().isEmpty()) return view;
+        return new ClientView(view.getId(), view.getChannelId(), view.getNickname(),
+                previous.getUniqueIdentifier(), view.getType(), view.isInputMuted(),
+                view.isOutputMuted(), view.isAway());
     }
 
     private ClientView toClient(Client client) {
@@ -2113,14 +2303,24 @@ public final class TeamSpeakGateway implements TS3Listener, AutoCloseable {
 
     @Override
     public void close() {
-        closed = true;
+        LocalTeamspeakClientSocket current;
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            current = socket;
+            disconnect();
+        }
         timerHttpExecutor.shutdownNow();
-        disconnect();
         sessionMarkerRetryExecutor.shutdownNow();
-        ioExecutor.shutdownNow();
+        ioExecutor.shutdown();
         try {
-            ioExecutor.awaitTermination(2, TimeUnit.SECONDS);
+            if (!ioExecutor.awaitTermination(2, TimeUnit.SECONDS)) {
+                if (current != null) closeSocket(current);
+                ioExecutor.shutdownNow();
+            }
         } catch (InterruptedException interrupted) {
+            if (current != null) closeSocket(current);
+            ioExecutor.shutdownNow();
             Thread.currentThread().interrupt();
         }
     }

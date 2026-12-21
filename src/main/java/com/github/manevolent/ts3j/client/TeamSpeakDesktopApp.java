@@ -165,6 +165,7 @@ public final class TeamSpeakDesktopApp extends Application {
         audioDeviceService.start();
         voiceNotificationService = new VoiceNotificationService(language,
                 appPreferences.voiceNotifications(), appPreferences.voiceNotificationVolume());
+        voiceNotificationService.prepareSounds();
         demoMode = demo;
         VoiceSessionRepository repository;
         if (demo) {
@@ -402,6 +403,7 @@ public final class TeamSpeakDesktopApp extends Application {
             return;
         }
         if (snapshot.getStatus() == ConnectionStatus.CONNECTING
+                || snapshot.getStatus() == ConnectionStatus.RECONNECTING
                 || snapshot.getStatus() == ConnectionStatus.DISCONNECTED
                 || snapshot.getStatus() == ConnectionStatus.ERROR) {
             selectedTextView = false;
@@ -764,10 +766,11 @@ public final class TeamSpeakDesktopApp extends Application {
         mainContent.getChildren().clear();
         errorLabel = null;
         ChannelView channel = snapshot.getChannels().get(selectedChannelId);
-        if (snapshot.getStatus() == ConnectionStatus.CONNECTING) {
+        if (snapshot.getStatus() == ConnectionStatus.CONNECTING
+                || snapshot.getStatus() == ConnectionStatus.RECONNECTING) {
             ProgressIndicator progress = new ProgressIndicator();
             progress.setMaxSize(32, 32);
-            mainContent.getChildren().addAll(progress, new Label(t("connecting")));
+            mainContent.getChildren().addAll(progress, new Label(t(snapshot.getStatus() == ConnectionStatus.RECONNECTING ? "reconnecting" : "connecting")));
             return;
         }
         if (channel == null) {
@@ -990,6 +993,10 @@ public final class TeamSpeakDesktopApp extends Application {
     private void renderConnection(GatewaySnapshot snapshot) {
         String server = snapshot.getServerId().isEmpty() ? t("server.none") : snapshot.getServerId();
         switch (snapshot.getStatus()) {
+            case RECONNECTING:
+                statusLabel.setText(t("status.reconnecting"));
+                statusDetailLabel.setText(server);
+                break;
             case CONNECTING:
                 statusLabel.setText(t("status.connecting"));
                 statusDetailLabel.setText(server);
@@ -1012,6 +1019,7 @@ public final class TeamSpeakDesktopApp extends Application {
                 break;
         }
         connectButton.setDisable(snapshot.getStatus() == ConnectionStatus.CONNECTING
+                || snapshot.getStatus() == ConnectionStatus.RECONNECTING
                 || snapshot.getStatus() == ConnectionStatus.CONNECTED_IN_CHANNEL
                 || snapshot.getStatus() == ConnectionStatus.CONNECTED_NO_CHANNEL);
         disconnectButton.setDisable(snapshot.getStatus() == ConnectionStatus.DISCONNECTED

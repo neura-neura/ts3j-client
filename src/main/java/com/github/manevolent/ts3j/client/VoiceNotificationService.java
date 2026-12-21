@@ -16,15 +16,19 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Serializes TeamSpeak activity announcements so overlapping events do not
- * talk over one another. Windows SAPI provides the spoken message, while the
- * bundled app-owned cue pack remains available when SAPI cannot start.
+ * Announces TeamSpeak activity and plays immediate feedback for local actions.
+ * Spoken announcements are serialized; control cues interrupt the previous cue.
  */
 final class VoiceNotificationService implements AutoCloseable {
     private static final String SOUND_RESOURCE_ROOT =
@@ -34,16 +38,18 @@ final class VoiceNotificationService implements AutoCloseable {
         thread.setDaemon(true);
         return thread;
     });
-    /**
-     * Outbound chat cues are local feedback and must not wait behind a long
-     * SAPI announcement or a join/leave notification. A dedicated serial lane
-     * still prevents consecutive clicks from starting overlapping cues.
-     */
-    private final ExecutorService immediateExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread thread = new Thread(r, "ts3j-client-chat-notifications");
+    /** Local actions replace the previous cue, independent of spoken announcements. */
+    private final ThreadPoolExecutor immediateExecutor = new ThreadPoolExecutor(1, 1, 0L,
+            TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(), r -> {
+        Thread thread = new Thread(r, "ts3j-client-immediate-notifications");
         thread.setDaemon(true);
         return thread;
     });
+    // Each executor owns its own pre-opened audio lines for packaged WAV files.
+    private final Map<String, Clip> immediateClips = new HashMap<>();
+    private final Map<String, Clip> announcementClips = new HashMap<>();
+    private Clip activeImmediateClip;
+    private Future<?> pendingImmediate;
     private volatile UiLanguage language;
     private volatile boolean enabled;
     private volatile int volumePercent;
@@ -63,12 +69,14 @@ final class VoiceNotificationService implements AutoCloseable {
         language = value == null ? UiLanguage.ENGLISH : value;
     }
 
-    void setEnabled(boolean value) {
+    synchronized void setEnabled(boolean value) {
         enabled = value;
+        if (!value) replaceImmediate(this::stopImmediateClip);
     }
 
-    void setVolumePercent(int value) {
+    synchronized void setVolumePercent(int value) {
         volumePercent = boundedVolume(value);
+        if (volumePercent == 0) replaceImmediate(this::stopImmediateClip);
     }
 
     int volumePercent() {
@@ -79,27 +87,118 @@ final class VoiceNotificationService implements AutoCloseable {
         return enabled;
     }
 
-    void enqueue(TeamSpeakActivity activity) {
+    void prepareSounds() {
+        if (closed) return;
+        try {
+            immediateExecutor.execute(() -> prepareClips(immediateClips, true));
+            executor.execute(() -> prepareClips(announcementClips, false));
+        } catch (RuntimeException ignored) {
+            // The service may have closed before the preparation task ran.
+        }
+    }
+
+    private void prepareClips(Map<String, Clip> clips, boolean immediate) {
+        for (TeamSpeakActivity.Type type : TeamSpeakActivity.Type.values()) {
+            if (closed || Thread.currentThread().isInterrupted()) return;
+            if (type.isImmediateFeedback() == immediate) loadClip(clips, soundFileFor(type));
+        }
+    }
+
+    synchronized void enqueue(TeamSpeakActivity activity) {
         if (activity == null || closed || !enabled) return;
         try {
-            ExecutorService destination = activity.getType() == TeamSpeakActivity.Type.CHAT_SENT
-                    ? immediateExecutor : executor;
-            destination.execute(() -> announce(activity));
+            if (activity.getType().isImmediateFeedback()) {
+                replaceImmediate(() -> playImmediate(activity));
+            } else {
+                executor.execute(() -> announce(activity));
+            }
         } catch (RuntimeException ignored) {
             // Shutdown races must never leak into the TeamSpeak event thread.
         }
     }
 
+    private void replaceImmediate(Runnable action) {
+        if (closed) return;
+        if (pendingImmediate != null) pendingImmediate.cancel(true);
+        immediateExecutor.purge();
+        pendingImmediate = immediateExecutor.submit(action);
+    }
+
+    private void playImmediate(TeamSpeakActivity activity) {
+        stopImmediateClip();
+        if (closed || !enabled || volumePercent <= 0 || Thread.currentThread().isInterrupted()) return;
+        String soundFile = soundFileFor(activity.getType());
+        Clip clip = loadClip(immediateClips, soundFile);
+        if (Thread.currentThread().isInterrupted() || closed || !enabled || volumePercent <= 0) return;
+        if (clip != null) {
+            try {
+                clip.setFramePosition(0);
+                applyVolume(clip, volumePercent);
+                clip.start();
+                activeImmediateClip = clip;
+                return;
+            } catch (RuntimeException unavailable) {
+                clip.close();
+                immediateClips.remove(soundFile);
+            }
+        }
+        // A platform mixer may not expose Clip. The existing native playback
+        // fallback is cancellable, so even there an older cue cannot build up.
+        playSoundWithSystemPlayer(soundFile, volumePercent);
+    }
+
+    private Clip loadClip(Map<String, Clip> clips, String soundFile) {
+        if (soundFile == null || closed) return null;
+        Clip cached = clips.get(soundFile);
+        if (cached != null && cached.isOpen()) return cached;
+        URL resource = getClass().getResource(SOUND_RESOURCE_ROOT + soundFile);
+        if (resource == null) return null;
+        Clip clip = null;
+        try (AudioInputStream stream = AudioSystem.getAudioInputStream(resource)) {
+            clip = AudioSystem.getClip();
+            clip.open(stream);
+            clips.put(soundFile, clip);
+            return clip;
+        } catch (Exception unavailable) {
+            if (clip != null) clip.close();
+            return null;
+        }
+    }
+
+    private void stopImmediateClip() {
+        Clip clip = activeImmediateClip;
+        activeImmediateClip = null;
+        if (clip == null) return;
+        try {
+            clip.stop();
+            clip.flush();
+        } catch (RuntimeException unavailable) {
+            clip.close();
+            immediateClips.values().remove(clip);
+        }
+    }
+
+    private void closeImmediateClips() {
+        stopImmediateClip();
+        closeClips(immediateClips);
+    }
+
+    private static void closeClips(Map<String, Clip> clips) {
+        for (Clip clip : clips.values()) clip.close();
+        clips.clear();
+    }
+
     private void announce(TeamSpeakActivity activity) {
-        if (closed || !enabled || volumePercent <= 0) return;
+        if (closed || !enabled || volumePercent <= 0 || Thread.currentThread().isInterrupted()) return;
         UiLanguage currentLanguage = language;
         int currentVolume = volumePercent;
         String message = messageFor(activity, currentLanguage);
         String soundFile = soundFileFor(activity.getType());
         if (soundFile != null && !prefersSpeech(activity.getType())
                 && playSound(soundFile, currentVolume)) return;
+        if (Thread.currentThread().isInterrupted()) return;
         if (!message.isEmpty() && speak(message, currentLanguage.getLocale(), currentVolume)) return;
-        if (soundFile != null) playSound(soundFile, currentVolume);
+        if (soundFile != null && !Thread.currentThread().isInterrupted()) playSound(soundFile, currentVolume);
     }
 
     static String messageFor(TeamSpeakActivity activity, UiLanguage language) {
@@ -160,11 +259,19 @@ final class VoiceNotificationService implements AutoCloseable {
     }
 
     private boolean playSound(String fileName, int volume) {
+        if (closed || !enabled || Thread.currentThread().isInterrupted()) return false;
+        Clip clip = loadClip(announcementClips, fileName);
+        if (clip != null && playAnnouncementClip(fileName, clip, volume)) return true;
+        return playSoundWithSystemPlayer(fileName, volume);
+    }
+
+    private boolean playSoundWithSystemPlayer(String fileName, int volume) {
+        if (closed || !enabled || volume <= 0 || Thread.currentThread().isInterrupted()) return false;
         URL resource = getClass().getResource(SOUND_RESOURCE_ROOT + fileName);
-        if (resource == null) return false;
+        if (resource == null || Thread.currentThread().isInterrupted()) return false;
         if (isMacOs() && playSoundWithMacOs(resource, volume)) return true;
-        if (isWindows() && playSoundWithWindowsMixer(resource, volume)) return true;
-        return playSoundWithJavaSound(resource, volume);
+        if (Thread.currentThread().isInterrupted()) return false;
+        return isWindows() && playSoundWithWindowsMixer(resource, volume);
     }
 
     /**
@@ -191,21 +298,30 @@ final class VoiceNotificationService implements AutoCloseable {
         }
     }
 
-    private boolean playSoundWithJavaSound(URL resource, int volume) {
-        try (AudioInputStream stream = AudioSystem.getAudioInputStream(resource)) {
-            Clip clip = AudioSystem.getClip();
-            try {
-                clip.open(stream);
-                applyVolume(clip, volume);
-                clip.start();
-                while (clip.isRunning() && !closed && enabled) {
-                    Thread.sleep(25L);
-                }
-            } finally {
-                clip.close();
+    private boolean playAnnouncementClip(String fileName, Clip clip, int volume) {
+        try {
+            clip.setFramePosition(0);
+            applyVolume(clip, volume);
+            clip.start();
+            // Clip.start() may return before the output line begins moving.
+            // Wait for the actual frame position, bounded by the WAV duration.
+            long deadline = System.nanoTime() + TimeUnit.MICROSECONDS.toNanos(clip.getMicrosecondLength())
+                    + TimeUnit.MILLISECONDS.toNanos(250L);
+            while (!closed && enabled && clip.getFramePosition() < clip.getFrameLength()
+                    && System.nanoTime() < deadline) {
+                Thread.sleep(10L);
             }
+            clip.stop();
+            clip.flush();
             return true;
-        } catch (Exception ignored) {
+        } catch (InterruptedException interrupted) {
+            clip.stop();
+            clip.flush();
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (RuntimeException unavailable) {
+            clip.close();
+            announcementClips.remove(fileName);
             return false;
         }
     }
@@ -382,12 +498,16 @@ final class VoiceNotificationService implements AutoCloseable {
         if (command == null || command.isEmpty()) return false;
         Process process = null;
         try {
+            if (Thread.currentThread().isInterrupted()) return false;
             process = new ProcessBuilder(command)
                     .redirectErrorStream(true)
                     .redirectOutput(ProcessBuilder.Redirect.INHERIT)
                     .start();
             boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
             return finished && process.exitValue() == 0;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
         } catch (Exception ignored) {
             return false;
         } finally {
@@ -402,15 +522,19 @@ final class VoiceNotificationService implements AutoCloseable {
         String encoded = Base64.getEncoder().encodeToString(script.getBytes(StandardCharsets.UTF_16LE));
         Process process = null;
         try {
+            if (Thread.currentThread().isInterrupted()) return false;
             process = new ProcessBuilder(powershell, "-NoLogo", "-NoProfile", "-NonInteractive",
                     "-WindowStyle", "Hidden", "-EncodedCommand", encoded)
                     .redirectErrorStream(true).start();
             boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
             return finished && process.exitValue() == 0;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
         } catch (Exception ignored) {
             return false;
         } finally {
-            if (process != null) process.destroy();
+            if (process != null && process.isAlive()) process.destroyForcibly();
         }
     }
 
@@ -480,14 +604,20 @@ final class VoiceNotificationService implements AutoCloseable {
 
     @Override
     public void close() {
-        closed = true;
+        synchronized (this) {
+            if (closed) return;
+            replaceImmediate(this::closeImmediateClips);
+            closed = true;
+            immediateExecutor.shutdown();
+        }
         executor.shutdownNow();
-        immediateExecutor.shutdownNow();
         try {
             executor.awaitTermination(2L, TimeUnit.SECONDS);
             immediateExecutor.awaitTermination(2L, TimeUnit.SECONDS);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
+        } finally {
+            if (executor.isTerminated()) closeClips(announcementClips);
         }
     }
 }
